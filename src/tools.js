@@ -23,6 +23,7 @@ import { pickFace, keepFace, facesCount, faceSendState, markFaceSent, listFaces 
 import { appendFact, upsertGlossaryTerm } from './settings.js'
 import { auditOutbound } from './audit.js'
 import { lookupMeme } from './meme.js'
+import { fileToBase64, getFileSize, isLocalEndpoint, sizeToMB } from './utils.js'
 import { downloadImage, lastImageMessageIdOf, lastVoiceMessageIdOf, runAsr } from './inbound.js'
 import { stripLeakedThinking } from './outbound.js'
 import { hasSilentMark, stripSilentMark } from './prompts.js'
@@ -117,8 +118,9 @@ const LIKE_DESC =
   '一般是表达鼓励或者「我看到你了」。'
 
 const IMAGE_DESC =
-  '把本地的一张图片发到当前 QQ 对话里。file 传绝对路径或电脑上的文件名。' +
-  '发之前确认文件确实存在，别传不存在的路径。'
+  '把一张图片发到当前 QQ 对话里。file 给**本机图片的绝对路径**（或 http(s) 图片链接）。' +
+  '连的是本机 NapCat 时 file 原样转发；连的是远程 NapCat 时，路径会先读出来转成 `base64://` 再发，链接照样直传。' +
+  '本地文件的单张上限跟 imageMaxMB 一致，超了直接拒；链接不预检。'
 
 const RECALL_DESC =
   '撤回自己在当前对话里刚发出的一条消息。QQ 只允许撤回两分钟内的消息，超过就会失败。'
@@ -880,7 +882,11 @@ export function registerTools(ctx, { client, manager, config, logger, pin, wake,
     parameters: {
       type: 'object',
       properties: {
-        file: { type: 'string', description: '图片的绝对路径，或 QQ 能识别的文件名' },
+        file: {
+          type: 'string',
+          description:
+            '本机图片的绝对路径，或 http(s) 图片链接；本机部署时原样转发，跨机时路径转成 base64、链接直传',
+        },
       },
       required: ['file'],
       additionalProperties: false,
@@ -907,18 +913,37 @@ export function registerTools(ctx, { client, manager, config, logger, pin, wake,
       // 图片也算「发图」，跟表情包共用同一个节奏闸
       const gate = faceSendState(config)
       if (!gate.allowed) return { ok: false, target: record.label, reason: gate.reason }
+
+      // 本机回环：file 原样转发，跟改动前一致（路径、文件名都交给 NapCat 自己判）；
+      // 跨机：NapCat 访问不到本地磁盘，绝对路径读出来转 base64，链接直传
+      const localEndpoint = isLocalEndpoint(config?.wsUrl ?? client?.url)
+      const isUrl = /^https?:\/\//i.test(file)
+      const maxMB = config?.imageMaxMB
+      let sendFile
+      try {
+        // 体积检查只看读得到大小的本地文件；链接不预检
+        const size = isUrl ? 0 : await getFileSize(file)
+        if (size > maxMB * 1024 * 1024) {
+          return { ok: false, target: record.label, reason: `图片有 ${sizeToMB(size)}MB，超过 ${maxMB}MB 上限` }
+        }
+        sendFile = localEndpoint || isUrl ? file : await fileToBase64(file)
+      } catch (err) {
+        logger.warn?.(`qq_send_image 图片处理失败: ${err?.message ?? err}`)
+        return { ok: false, target: record.label, reason: err?.message ?? String(err) }
+      }
+
       const action = record.scope === 'group' ? 'send_group_msg' : 'send_private_msg'
       try {
         await client.call(action, {
           ...peerOf(record),
-          message: [{ type: 'image', data: { file } }],
+          message: [{ type: 'image', data: { file: sendFile } }],
         })
         markFaceSent()
         noteToolSent(record, '[图片]')
         return { ok: true, target: record.label }
       } catch (err) {
         logger.warn?.(`qq_send_image 失败: ${err?.message ?? err}`)
-        return { ok: false, target: record.label }
+        return { ok: false, target: record.label, reason: `onebot/NapCat 处理异常：${err?.message ?? err}` }
       }
     },
   })
@@ -1415,10 +1440,30 @@ export function registerTools(ctx, { client, manager, config, logger, pin, wake,
             reason: `收藏的图片文件不见了：${face.path}（换一个吧，或者让主人重新收一张）`,
           }
         }
+        // 跨机部署时 onebot/NapCat 访问不到本地路径，跟 qq_send_image 一样：本机直传路径，跨机转 base64
+        let fileRef = face.path
+        try {
+          const maxMB = config?.imageMaxMB
+          const size = await getFileSize(face.path)
+          if (size > maxMB * 1024 * 1024) {
+            return {
+              ok: false,
+              mode: 'none',
+              messageId: 0,
+              reason: `这张图片大小为 ${sizeToMB(size)}MB，超过 ${maxMB}MB 上限`,
+            }
+          }
+          if (!isLocalEndpoint(config?.wsUrl ?? client?.url)) {
+            fileRef = await fileToBase64(face.path)
+          }
+        } catch (err) {
+          logger.warn?.(`qq_mface 图片转换失败: ${err?.message ?? err}`)
+          return { ok: false, mode: 'none', messageId: 0, reason: `读不出收藏的图片：${err?.message ?? err}` }
+        }
         try {
           const result = await client.call(action, {
             ...target,
-            message: [{ type: 'image', data: { file: face.path } }],
+            message: [{ type: 'image', data: { file: fileRef } }],
           })
           const sentId = Number(result?.message_id ?? result?.data?.message_id ?? 0)
           if (sentId > 0) {

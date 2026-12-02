@@ -263,7 +263,9 @@ export const ConfigSchema = Schema.object({
     .description('收到的图片下载到哪个目录；留空用 <cwd>/图片缓存'),
   imageMaxMB: Schema.number()
     .default(8)
-    .description('单张图片最大体积（MB），超过就丢弃不下载'),
+    .description(
+      '单张图片最大体积（MB）：收图时超过就丢弃不下载；qq_send_image 发本地文件时超过就拒发',
+    ),
 
   // ── 工具：查梗 ──
   memeDb: Schema.string()
